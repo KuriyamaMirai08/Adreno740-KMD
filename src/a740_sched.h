@@ -140,11 +140,13 @@
 
 /* Responsive 120 Hz DCVS tuning constants (shared between hw.c & host unit tests) */
 #define A740_DEVFREQ_POLL_MS                20u
-#define A740_THERMAL_PASSIVE_POLL_MS        100u
+#define A740_DCVS_DOWNSCALE_HOLD_TICKS      3u   /* 60 ms low-busy hold before stepping down */
+#define A740_DCVS_ACTIVE_FLOOR_MS           200u /* Hold >= OPP4 while frames arrive within 200 ms */
+#define A740_THERMAL_PASSIVE_POLL_MS        250u /* Mainline sm8550.dtsi polling-delay-passive */
 #define A740_GPU_TRIP0_MC                   85000
 #define A740_GPU_TRIP1_MC                   90000
 #define A740_GPU_TRIP_HYST_MC               2000
-#define A740_GPU_TREND_DEADBAND_MC          500
+#define A740_GPU_TREND_DEADBAND_MC          1000 /* 1.0C deadband across 8 TSENS2 GPU sensors */
 #define A740_GPU_TRIP0_MAX_COOL             4u   /* Hold >= 401 MHz floor below 90C hot trip */
 #define A740_GPU_MAX_COOL_STATE             7u   /* Full 220 MHz safety floor at >= 90C hot trip */
 #define A740_INACTIVE_PERIOD_MS             600u
@@ -418,3 +420,10 @@ typedef struct _A740_GPU_THERMAL_STATE {
 void A740GpuThermalReset(A740_GPU_THERMAL_STATE *st);
 int  A740GpuThermalStep(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
                         uint64_t now_ms, uint32_t *out_cool_state);
+
+/* Downscale hysteresis + active-submission floor for 20 ms devfreq polling:
+ * preserves instant 20 ms ramp-up for 120 Hz UI/drag while preventing CPU/Prism-bound
+ * games (~100 ms/frame) from collapsing to 220 MHz / bw=3 during inter-frame gaps. */
+uint32_t A740DcvsApplyDownscaleHold(uint32_t cur_opp, uint32_t raw_target_opp,
+                                    uint32_t max_allowed_opp, uint64_t since_submit_ms,
+                                    uint32_t *down_streak);

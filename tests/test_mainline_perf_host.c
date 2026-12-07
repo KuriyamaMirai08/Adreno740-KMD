@@ -627,6 +627,59 @@ static void test_preempt_entry_progress_guard(void) {
     printf("[PASS] test_preempt_entry_progress_guard\n");
 }
 
+static void test_dcvs_downscale_hold_and_thermal_cadence(void) {
+    /* Verify mainline sm8550.dtsi thermal cadence (250ms, 1.0C deadband) and downscale hold */
+    assert(A740_THERMAL_PASSIVE_POLL_MS == 250u);
+    assert(A740_GPU_TREND_DEADBAND_MC == 1000);
+    assert(A740_DCVS_DOWNSCALE_HOLD_TICKS == 3u);
+    assert(A740_DCVS_ACTIVE_FLOOR_MS == 200u);
+
+    uint32_t streak = 0u;
+    /* 1. Ramp-up is ALWAYS instant (zero latency regression for 120 Hz UI/window drag) */
+    assert(A740DcvsApplyDownscaleHold(0u, 7u, 7u, 100ULL, &streak) == 7u && streak == 0u);
+    assert(A740DcvsApplyDownscaleHold(4u, 6u, 7u, 5ULL, &streak) == 6u && streak == 0u);
+
+    /* 2. Slow-frame CPU/Prism game (100ms between submits -> since_submit_ms < 200ms):
+     *    even if 20ms devfreq poll sees busy=0% (raw=0), NEVER drops below OPP4 (475 MHz)! */
+    streak = 0u;
+    assert(A740DcvsApplyDownscaleHold(5u, 0u, 7u, 80ULL, &streak) == 5u && streak == 1u);
+    assert(A740DcvsApplyDownscaleHold(5u, 0u, 7u, 100ULL, &streak) == 5u && streak == 2u);
+    assert(A740DcvsApplyDownscaleHold(5u, 0u, 7u, 120ULL, &streak) == 4u && streak == 0u);
+    /* Once at OPP4 with active submits (< 200ms), stays pinned at OPP4 across arbitrary 20ms quiet gaps */
+    for (int i = 0; i < 10; i++) {
+        assert(A740DcvsApplyDownscaleHold(4u, 0u, 7u, 95ULL, &streak) == 4u && streak == 0u);
+    }
+
+    /* 3. Thermal ceiling ALWAYS overrides active floor immediately (never exceeds max_allowed_opp) */
+    streak = 0u;
+    assert(A740DcvsApplyDownscaleHold(5u, 2u, 3u, 50ULL, &streak) == 3u && streak == 0u);
+    assert(A740DcvsApplyDownscaleHold(3u, 0u, 3u, 50ULL, &streak) == 3u && streak == 0u);
+
+    /* 4. Truly quiet (>= 200ms since last submit): holds for 2 ticks (40ms), then scales down on tick 3 (60ms) */
+    streak = 0u;
+    assert(A740DcvsApplyDownscaleHold(4u, 0u, 7u, 250ULL, &streak) == 4u && streak == 1u);
+    assert(A740DcvsApplyDownscaleHold(4u, 0u, 7u, 270ULL, &streak) == 4u && streak == 2u);
+    assert(A740DcvsApplyDownscaleHold(4u, 0u, 7u, 290ULL, &streak) == 0u && streak == 0u);
+
+    /* 5. Thermal governor: +-0.8C TSENS jitter around 86C-87C MUST NOT chatter cooling state */
+    A740_GPU_THERMAL_STATE ts;
+    A740GpuThermalReset(&ts);
+    uint32_t cool = 0u;
+    assert(A740GpuThermalStep(&ts, 86000, 1000ULL, &cool) == 1 && cool == 1u);
+    /* < 250ms cadence: ignored */
+    assert(A740GpuThermalStep(&ts, 88000, 1100ULL, &cool) == 1 && cool == 1u);
+    /* +-800mC jitter at 250ms cadence: stays rock steady at cool=1 */
+    assert(A740GpuThermalStep(&ts, 86800, 1300ULL, &cool) == 1 && cool == 1u);
+    assert(A740GpuThermalStep(&ts, 86100, 1600ULL, &cool) == 1 && cool == 1u);
+    /* Real +1.5C rise at 250ms cadence: steps smoothly to cool=2 */
+    assert(A740GpuThermalStep(&ts, 87600, 1900ULL, &cool) == 1 && cool == 2u);
+    /* >= 90C hot trip: full safety ramp toward cool=7 */
+    assert(A740GpuThermalStep(&ts, 90500, 2200ULL, &cool) == 1 && cool == 3u);
+    assert(A740GpuThermalStep(&ts, 90500, 2500ULL, &cool) == 1 && cool == 4u);
+
+    printf("[PASS] test_dcvs_downscale_hold_and_thermal_cadence\n");
+}
+
 int main(void) {
     test_dcvs_wake_boost_policy();
     test_map_hash_bucket_distribution();
@@ -636,6 +689,7 @@ int main(void) {
     test_gmu_bw_tbl_vote_x_and_acd();
     test_dpu9_sspp_unpack_pattern();
     test_preempt_entry_progress_guard();
-    printf("ALL 8 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT HOST SUITES PASSED!\n");
+    test_dcvs_downscale_hold_and_thermal_cadence();
+    printf("ALL 9 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT + DCVS/THERM HOST SUITES PASSED!\n");
     return 0;
 }

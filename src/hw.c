@@ -4878,6 +4878,8 @@ static ULONGLONG              g_BoostMinHz = 0;
 static LONGLONG               g_BoostEndQpc = 0;
 static ULONG                  g_DcvsVotes = 0;
 static ULONG                  g_IdleDrops = 0;
+static ULONG                  g_ThermLogs = 0;
+static ULONG                  g_DcvsDownStreak = 0;
 static ULONG                  g_GpuCoolState = 0; /* aggregated cooling state (0..7) */
 static A740_GPU_THERMAL_STATE g_GpuThermState;
 
@@ -4893,6 +4895,7 @@ static VOID HwDcvsResetStateLocked(VOID)
     InterlockedExchange64(&g_LastSubmitQpc, now.QuadPart);
     g_BoostMinHz = 0;
     g_BoostEndQpc = 0;
+    g_DcvsDownStreak = 0;
     g_GpuCoolState = 0;
     A740GpuThermalReset(&g_GpuThermState);
 }
@@ -5069,16 +5072,20 @@ static BOOLEAN HwDcvsTickLocked(VOID)
         return passiveActive;
     }
 
-    /* Immediate thermal ceiling enforcement even on 10 ms passive ticks */
+    /* Immediate thermal ceiling enforcement */
     if (curOpp > maxAllowedOpp) {
+        g_DcvsDownStreak = 0u;
         if (HwDcvsSendVoteLocked(g_Sm8550GpuOppLvl[maxAllowedOpp], g_Sm8550GpuBwLvl[maxAllowedOpp],
                                  g_Sm8550GpuOppHz[maxAllowedOpp], "DCVS_THERM")) {
             InterlockedExchange(&g_DcvsOppIdx, (LONG)maxAllowedOpp);
             curOpp = maxAllowedOpp;
             g_DcvsVotes++;
-            LogPrint("hw: thermal throttle Tgpu=%dC cool=%u -> opp=%u (%lluMHz)\n",
-                     (int)(peakMc / 1000), g_GpuCoolState, maxAllowedOpp,
-                     g_Sm8550GpuOppHz[maxAllowedOpp] / 1000000ULL);
+            g_ThermLogs++;
+            if (g_ThermLogs <= 8u || (g_ThermLogs % 64u) == 0u) {
+                LogPrint("hw: thermal throttle Tgpu=%dC cool=%u -> opp=%u (%lluMHz) n=%u\n",
+                         (int)(peakMc / 1000), g_GpuCoolState, maxAllowedOpp,
+                         g_Sm8550GpuOppHz[maxAllowedOpp] / 1000000ULL, g_ThermLogs);
+            }
         }
     }
 
@@ -5120,7 +5127,13 @@ static BOOLEAN HwDcvsTickLocked(VOID)
         }
     }
 
-    ULONG targetIdx = HwFreqToOppIdx(desiredHz, maxAllowedOpp);
+    ULONG rawTargetIdx = HwFreqToOppIdx(desiredHz, maxAllowedOpp);
+    LONGLONG lastSubQpc = InterlockedCompareExchange64(&g_LastSubmitQpc, 0, 0);
+    ULONGLONG sinceSubMs = (lastSubQpc > 0 && now.QuadPart > lastSubQpc)
+                           ? (((ULONGLONG)(now.QuadPart - lastSubQpc) * 1000ULL) / (ULONGLONG)freq.QuadPart)
+                           : (ULONGLONG)A740_DCVS_ACTIVE_FLOOR_MS;
+    ULONG targetIdx = (ULONG)A740DcvsApplyDownscaleHold(
+        curOpp, rawTargetIdx, maxAllowedOpp, sinceSubMs, (uint32_t *)&g_DcvsDownStreak);
     if (targetIdx != curOpp) {
         if (HwDcvsSendVoteLocked(g_Sm8550GpuOppLvl[targetIdx], g_Sm8550GpuBwLvl[targetIdx],
                                  g_Sm8550GpuOppHz[targetIdx], "DCVS_GOV")) {

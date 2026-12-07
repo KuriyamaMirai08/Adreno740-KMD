@@ -1053,3 +1053,43 @@ uint64_t A740GicPickHealRouter(uint64_t cur_router, uint64_t cur_mpidr)
     (void)cur_mpidr;
     return 0ULL;
 }
+
+uint32_t A740DcvsApplyDownscaleHold(uint32_t cur_opp, uint32_t raw_target_opp,
+                                    uint32_t max_allowed_opp, uint64_t since_submit_ms,
+                                    uint32_t *down_streak)
+{
+    if (raw_target_opp > max_allowed_opp) {
+        raw_target_opp = max_allowed_opp;
+    }
+    /* Ramp-up or steady: apply immediately (preserves 20 ms 120 Hz UI responsiveness). */
+    if (raw_target_opp >= cur_opp) {
+        if (down_streak) *down_streak = 0u;
+        return raw_target_opp;
+    }
+    /* If thermal ceiling dropped below cur_opp, enforce ceiling immediately. */
+    if (cur_opp > max_allowed_opp) {
+        if (down_streak) *down_streak = 0u;
+        return max_allowed_opp;
+    }
+    /* Active-submission floor: while frames are arriving within A740_DCVS_ACTIVE_FLOOR_MS,
+     * never drop below OPP4 (475 MHz) (clamped to thermal ceiling max_allowed_opp). */
+    uint32_t effective_target = raw_target_opp;
+    if (since_submit_ms < (uint64_t)A740_DCVS_ACTIVE_FLOOR_MS) {
+        uint32_t floor_opp = A740_DCVS_WAKE_BOOST_OPP_IDX;
+        if (floor_opp > max_allowed_opp) floor_opp = max_allowed_opp;
+        if (effective_target < floor_opp) effective_target = floor_opp;
+    }
+    if (effective_target >= cur_opp) {
+        if (down_streak) *down_streak = 0u;
+        return cur_opp;
+    }
+    /* Require A740_DCVS_DOWNSCALE_HOLD_TICKS consecutive low-busy windows before stepping down. */
+    if (down_streak) {
+        (*down_streak)++;
+        if (*down_streak < A740_DCVS_DOWNSCALE_HOLD_TICKS) {
+            return cur_opp;
+        }
+        *down_streak = 0u;
+    }
+    return effective_target;
+}
